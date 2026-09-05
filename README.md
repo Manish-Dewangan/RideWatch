@@ -1,0 +1,10 @@
+# RideWatch: AI-Powered Real-Time Traffic Violation Detection
+
+An end-to-end intelligent traffic surveillance and violation enforcement system leveraging Computer Vision, Deep Learning, and Automated Number Plate Recognition (ANPR).
+
+## Objectives
+- Real-time detection of Helmet-less two-wheeler riders.
+- Real-time detection of Triple Riding (over-capacity riders).
+- Automatic License Plate localization and OCR character recognition.
+- Multi-Object Tracking (MOT) for persistent vehicle-rider trajectory association.
+- Unified web dashboard for traffic authorities and live alerts.
