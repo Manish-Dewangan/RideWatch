@@ -1,0 +1,51 @@
+# ==========================================
+# Datasets and Dataset Archives (Crucial)
+# ==========================================
+Helmet_Dataset/
+Number_Plate_Dataset/
+Tripple_riding_dataset/
+*.zip
+*.tar
+*.tar.gz
+*.rar
+*.7z
+
+# Explicit dataset archive names
+Helmet_Dataset.zip
+Tripple_riding_dataset.zip
+
+# ==========================================
+# Run Outputs, Uploads & Temporary Media
+# ==========================================
+runs/
+uploads/
+scratch_*
+
+# ==========================================
+# Python & Bytecode
+# ==========================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.ipynb_checkpoints/
+
+# ==========================================
+# Virtual Environments & IDE
+# ==========================================
+venv/
+.venv/
+env/
+ENV/
+.env
+.vscode/
+.idea/
+
+# ==========================================
+# Operating System & Agent Files
+# ==========================================
+.DS_Store
+Thumbs.db
+desktop.ini
+.agent/
