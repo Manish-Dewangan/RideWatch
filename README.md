@@ -8,3 +8,9 @@ An end-to-end intelligent traffic surveillance and violation enforcement system 
 - Automatic License Plate localization and OCR character recognition.
 - Multi-Object Tracking (MOT) for persistent vehicle-rider trajectory association.
 - Unified web dashboard for traffic authorities and live alerts.
+
+## Dataset Structure
+Datasets are structured in standard YOLO darknet format with images and corresponding normalized coordinate labels:
+- `Helmet_Dataset/`
+- `Tripple_riding_dataset/`
+- `Number_Plate_Dataset/`
