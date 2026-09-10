@@ -14,3 +14,6 @@ Datasets are structured in standard YOLO darknet format with images and correspo
 - `Helmet_Dataset/`
 - `Tripple_riding_dataset/`
 - `Number_Plate_Dataset/`
+
+## Model Training
+1. **Helmet Detection**: Fine-tuned on YOLOv8 Nano/Small architecture for edge deployment.
