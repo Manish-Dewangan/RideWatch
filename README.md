@@ -17,3 +17,5 @@ Datasets are structured in standard YOLO darknet format with images and correspo
 
 ## Model Training
 1. **Helmet Detection**: Fine-tuned on YOLOv8 Nano/Small architecture for edge deployment.
+
+2. **Triple-Riding Detection**: Detects motorcycles carrying more than 2 persons with adaptive spatial clustering.
