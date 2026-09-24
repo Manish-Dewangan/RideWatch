@@ -19,3 +19,9 @@ Datasets are structured in standard YOLO darknet format with images and correspo
 1. **Helmet Detection**: Fine-tuned on YOLOv8 Nano/Small architecture for edge deployment.
 
 2. **Triple-Riding Detection**: Detects motorcycles carrying more than 2 persons with adaptive spatial clustering.
+
+3. **Automated Number Plate Recognition (ANPR)**:
+   - High-resolution plate cropping.
+   - Contrast enhancement and CLAHE binarization.
+   - Dual-engine recognition: Deep CRNN with EasyOCR fallback.
+   - Indian standard RTO syntax regex filtering (e.g., `^[A-Z]{2}[0-9]{1,2}[A-Z]{0,3}[0-9]{4}$`).
