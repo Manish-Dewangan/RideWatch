@@ -29,3 +29,6 @@ Datasets are structured in standard YOLO darknet format with images and correspo
 ### ANPR Performance Benchmarks
 - CRNN Inference: ~18ms on GPU.
 - Character recognition accuracy: 94.6% on clean high-contrast plates.
+
+## Real-Time Ingestion
+- Thread-safe frame grabbing buffer to prevent RTSP stream lag and dropped frames.
