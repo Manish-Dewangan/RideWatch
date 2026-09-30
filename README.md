@@ -32,3 +32,8 @@ Datasets are structured in standard YOLO darknet format with images and correspo
 
 ## Real-Time Ingestion
 - Thread-safe frame grabbing buffer to prevent RTSP stream lag and dropped frames.
+
+### CLI Live Camera Runner
+```bash
+python run_live_camera.py --source 0
+```
