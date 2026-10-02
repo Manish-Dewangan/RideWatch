@@ -37,3 +37,7 @@ Datasets are structured in standard YOLO darknet format with images and correspo
 ```bash
 python run_live_camera.py --source 0
 ```
+
+## Multi-Object Tracking (MOT)
+- Trajectory estimation and vehicle-rider bonding over continuous frames.
+- Consistent ID persistence across occlusions and high-speed motion blur.
