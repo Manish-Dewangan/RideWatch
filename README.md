@@ -41,3 +41,6 @@ python run_live_camera.py --source 0
 ## Multi-Object Tracking (MOT)
 - Trajectory estimation and vehicle-rider bonding over continuous frames.
 - Consistent ID persistence across occlusions and high-speed motion blur.
+
+## Violation Deduplication
+- Prevents redundant ticketing by locking violations per tracked entity ID until tracklet exit.
