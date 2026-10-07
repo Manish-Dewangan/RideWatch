@@ -44,3 +44,8 @@ python run_live_camera.py --source 0
 
 ## Violation Deduplication
 - Prevents redundant ticketing by locking violations per tracked entity ID until tracklet exit.
+
+## Web Dashboard
+- Live monitoring feed with violation alerts.
+- Video analysis drag-and-drop file uploader.
+- Interactive violation analytics, search filters, and annotated evidence viewer.
