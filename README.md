@@ -49,3 +49,7 @@ python run_live_camera.py --source 0
 - Live monitoring feed with violation alerts.
 - Video analysis drag-and-drop file uploader.
 - Interactive violation analytics, search filters, and annotated evidence viewer.
+
+## Performance Optimization
+- Frame-skipping and batch inferencing support for constrained edge environments.
+- Optimized tensor memory footprint during long-duration RTSP monitoring sessions.
