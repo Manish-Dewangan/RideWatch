@@ -1,6 +1,7 @@
 # ==========================================
 # Datasets and Dataset Archives (Crucial)
 # ==========================================
+datasets/
 Helmet_Dataset/
 Number_Plate_Dataset/
 Tripple_riding_dataset/
@@ -49,3 +50,24 @@ ENV/
 Thumbs.db
 desktop.ini
 .agent/
+
+# ==========================================
+# Full-Stack Additions (Frontend, Backend & ML)
+# ==========================================
+node_modules/
+*/node_modules/
+Frontend/dist/
+frontend/dist/
+Backend/uploads/
+Backend/evidence/
+Backend/.env
+backend/.env
+ML/runs/
+ML/uploads/
+ML/scratch*
+ML/.env
+ML/__pycache__/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
