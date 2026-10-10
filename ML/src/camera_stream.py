@@ -29,6 +29,7 @@ class CameraStream:
         
         self.fps = 0.0
         self.frame_count = 0
+        self.loop_count = 0
         self.start_time = time.time()
         self.last_frame_time = time.time()
         self.is_connected = False
@@ -42,14 +43,30 @@ class CameraStream:
             source = source.strip()
             if source.isdigit():
                 self.source = int(source)
-            elif os.path.isfile(source):
-                self.source = os.path.abspath(source)
+                return
+
+            base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            candidates = [
+                source,
+                os.path.join(base_dir, source),
+                os.path.join(base_dir, "uploads", source),
+                os.path.join(base_dir, "uploads", os.path.basename(source))
+            ]
+            matched_file = None
+            for cand in candidates:
+                if os.path.isfile(cand):
+                    matched_file = os.path.abspath(cand)
+                    break
+
+            if matched_file is not None:
+                self.source = matched_file
                 self.is_file = True
                 print(f"[VIDEO SOURCE] Video File Mode: {self.source}")
             else:
                 self.source = source
         else:
             self.source = source
+
 
     def start(self):
         if self.is_running:
@@ -123,28 +140,32 @@ class CameraStream:
                 return False, None
 
             if self.is_file:
-                # Target real-world playback pacing: skip redundant frames if video has high FPS (e.g. 60 FPS)
-                read_stride = max(1, round(self.video_fps / 25.0))
-                ret = False
-                frame = None
-                for _ in range(read_stride):
-                    ret, frame = self.cap.read()
-                    if not ret or frame is None:
-                        break
-                    self.frame_count += 1
+                # Read sequential frames without dropping so detector sees all violators
+                ret, frame = self.cap.read()
+                self.frame_count += 1
 
                 if ret and frame is not None:
                     self.frame = frame
                     self.is_connected = True
                     return True, frame.copy()
                 else:
-                    print(f"[VIDEO FINISHED] Video stream finished (Single run complete): {self.source}")
-                    self.is_connected = False
-                    self.is_running = False
-                    if self.cap is not None:
-                        self.cap.release()
-                        self.cap = None
-                    return False, None
+                    # Video reached end of stream - seamlessly rewind to beginning for continuous surveillance
+                    self.loop_count += 1
+                    print(f"[VIDEO LOOP #{self.loop_count}] Video reached end, rewinding to beginning: {self.source}")
+                    self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    ret, frame = self.cap.read()
+                    if ret and frame is not None:
+                        self.frame = frame
+                        self.is_connected = True
+                        return True, frame.copy()
+                    else:
+                        print(f"[VIDEO FINISHED] Video stream stopped: {self.source}")
+                        self.is_connected = False
+                        self.is_running = False
+                        if self.cap is not None:
+                            self.cap.release()
+                            self.cap = None
+                        return False, None
             else:
                 # Live stream latest frame
                 if self.frame is not None:

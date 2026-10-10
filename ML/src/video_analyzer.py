@@ -37,7 +37,7 @@ class VideoAnalyzer:
         with self.lock:
             return self.jobs.get(job_id, None)
 
-    def start_analysis_job(self, job_id, video_path, conf_threshold=0.30, enable_ocr=True):
+    def start_analysis_job(self, job_id, video_path, conf_threshold=0.30, enable_ocr=True, on_violation=None):
         """Starts asynchronous video processing job."""
         job_dir = os.path.join(self.output_base_dir, job_id)
         os.makedirs(job_dir, exist_ok=True)
@@ -83,7 +83,7 @@ class VideoAnalyzer:
         # Launch background worker
         thread = threading.Thread(
             target=self._process_video_worker,
-            args=(job_id, video_path, output_video_path, csv_path, snapshots_dir, crops_dir, conf_threshold, enable_ocr),
+            args=(job_id, video_path, output_video_path, csv_path, snapshots_dir, crops_dir, conf_threshold, enable_ocr, on_violation),
             daemon=True
         )
         thread.start()
@@ -130,7 +130,7 @@ class VideoAnalyzer:
 
         return None, None
 
-    def _process_video_worker(self, job_id, video_path, output_video_path, csv_path, snapshots_dir, crops_dir, conf_threshold, enable_ocr):
+    def _process_video_worker(self, job_id, video_path, output_video_path, csv_path, snapshots_dir, crops_dir, conf_threshold, enable_ocr, on_violation=None):
         try:
             with self.lock:
                 self.jobs[job_id]["status"] = "processing"
@@ -153,7 +153,7 @@ class VideoAnalyzer:
                 self.jobs[job_id]["video_fps"] = round(video_fps, 2)
                 self.jobs[job_id]["duration_sec"] = round(duration_sec, 2)
 
-            # Initialize CSV file
+            # Initialize CSV file with 2-image evidence headers
             with open(csv_path, mode='w', newline='', encoding='utf-8') as f:
                 writer = csv.writer(f)
                 writer.writerow([
@@ -165,7 +165,7 @@ class VideoAnalyzer:
                     "Plate_Number",
                     "OCR_Confidence",
                     "Model_Confidence",
-                    "Snapshot_File",
+                    "Head_Proof_File",
                     "Plate_Crop_File"
                 ])
 
@@ -181,7 +181,7 @@ class VideoAnalyzer:
             tracker = VehicleViolationTracker(
                 min_confirm_frames=3,
                 max_disappeared_frames=int(2.5 * output_fps),
-                cooldown_seconds=10.0,
+                cooldown_seconds=15.0,
                 ocr_engine=self.ocr_engine if enable_ocr else None
             )
             class_names = self.model.names
@@ -200,6 +200,20 @@ class VideoAnalyzer:
 
             def _record_challan(chal):
                 nonlocal no_helmet_count, triple_riding_count, plates_logged, active_alert
+                extracted_plate = chal['plate']
+
+                # Multi-level Deduplication check against already recorded violations
+                is_real_plate = extracted_plate not in ["UNREADABLE / MANUAL REVIEW", "UNKNOWN", "NOT_RECOGNIZED", "", None]
+                if is_real_plate:
+                    p4 = extracted_plate[-4:] if len(extracted_plate) >= 4 and extracted_plate[-4:].isdigit() else ""
+                    for v in violations_found:
+                        prev_p = v.get('plate', '')
+                        if prev_p not in ["UNREADABLE / MANUAL REVIEW", "UNKNOWN", "NOT_RECOGNIZED", "", None]:
+                            prev_p4 = prev_p[-4:] if len(prev_p) >= 4 and prev_p[-4:].isdigit() else ""
+                            if tracker.are_plates_similar(extracted_plate, prev_p) or (p4 and prev_p4 and p4 == prev_p4):
+                                print(f"[DEDUP] VideoAnalyzer: Plate {extracted_plate} is duplicate. Challan suppressed.")
+                                return
+
                 c_box = chal['box']
                 c_type = chal['type']
                 c_name = chal['name']
@@ -207,40 +221,59 @@ class VideoAnalyzer:
                 c_frame_idx = chal.get('frame_idx') or frame_idx
                 c_time_sec = chal.get('timestamp_sec') or curr_time_sec
                 c_time_str = str(datetime.timedelta(seconds=int(c_time_sec)))
-                extracted_plate = chal['plate']
                 ocr_conf = chal['ocr_conf']
-                fine_amount = chal.get('fine_amount', "₹1,000.00")
 
                 active_alert = f"VIOLATION CONFIRMED: {c_name.upper()}"
                 if c_type == 'NO_HELMET':
                     no_helmet_count += 1
                 elif c_type == 'TRIPLE_RIDING':
                     triple_riding_count += 1
-                plates_logged += 1
 
                 event_id = len(violations_found) + 1
-                status_str = "OFFICIAL E-CHALLAN ISSUED"
 
-                # Save Plate Crop
+                # 2-IMAGE PIPELINE:
+                # 1. Save Plate Crop
                 crop_filename = f"plate_f{c_frame_idx}_{event_id}.jpg"
                 plate_crop = chal.get('plate_crop')
+                snap_fallback = chal.get('snapshot') if chal.get('snapshot') is not None else annotated
                 if plate_crop is not None and plate_crop.size > 0:
                     cv2.imwrite(os.path.join(crops_dir, crop_filename), plate_crop)
+                    if self.ocr_engine is not None and extracted_plate in ["UNREADABLE / MANUAL REVIEW", "UNKNOWN", "", None]:
+                        extracted_plate, ocr_conf = self.ocr_engine.extract_plate_text(plate_crop)
+                elif snap_fallback is not None and snap_fallback.size > 0:
+                    sh, sw = snap_fallback.shape[:2]
+                    fallback_crop = snap_fallback[int(sh * 0.65):sh, int(sw * 0.20):int(sw * 0.80)]
+                    cv2.imwrite(os.path.join(crops_dir, crop_filename), fallback_crop if fallback_crop.size > 0 else snap_fallback)
                 else:
                     crop_filename = ""
 
-                # Save Best Evidence Snapshot
-                snapshot_filename = f"violation_f{c_frame_idx}_{c_type}.jpg"
-                snapshot_img = chal.get('snapshot') if chal.get('snapshot') is not None else annotated
-                cv2.imwrite(os.path.join(snapshots_dir, snapshot_filename), snapshot_img)
+                # Verification Policy: Valid 10-character Indian plate AND OCR confidence >= 0.40 AND Model confidence >= 0.40
+                import re
+                is_verified = (
+                    extracted_plate not in ["UNREADABLE / LOW RESOLUTION", "UNKNOWN", "NOT_RECOGNIZED", "UNREADABLE / MANUAL REVIEW", ""]
+                    and len(extracted_plate) == 10
+                    and bool(re.match(r'^[A-Z]{2}[0-9]{2}[A-Z]{2}[0-9]{4}$', extracted_plate))
+                    and ocr_conf >= 0.40
+                    and c_conf >= 0.40
+                )
 
-                # Save Zoomed Bare-Head Proof Crop
+                if is_verified:
+                    plates_logged += 1
+                    status_str = "OFFICIAL E-CHALLAN ISSUED"
+                    fine_amount = "₹2,000.00" if c_type == 'TRIPLE_RIDING' else "₹1,000.00"
+                else:
+                    if len(extracted_plate) < 10 or ocr_conf < 0.40 or c_conf < 0.40 or extracted_plate in ["UNKNOWN", "NOT_RECOGNIZED", "UNREADABLE / LOW RESOLUTION", "", None]:
+                        extracted_plate = "UNREADABLE / MANUAL REVIEW"
+                    status_str = "PENDING MANUAL REVIEW"
+                    fine_amount = "₹0.00 (Pending Manual Verification)"
+
+                # 2. Save Zoomed Bare-Head / Offense Proof Crop
                 head_filename = f"head_proof_f{c_frame_idx}_{event_id}.jpg"
                 head_crop = chal.get('head_crop')
                 if head_crop is not None and head_crop.size > 0:
                     cv2.imwrite(os.path.join(snapshots_dir, head_filename), head_crop)
                 else:
-                    head_filename = snapshot_filename
+                    cv2.imwrite(os.path.join(snapshots_dir, head_filename), snap_fallback)
 
                 event_info = {
                     "id": event_id,
@@ -255,11 +288,17 @@ class VideoAnalyzer:
                     "model_conf": f"{int(c_conf * 100)}%",
                     "fine_amount": fine_amount,
                     "status": status_str,
-                    "snapshot": f"snapshots/{snapshot_filename}",
+                    "head_proof": f"snapshots/{head_filename}",
                     "crop": f"plate_crops/{crop_filename}" if crop_filename else "",
-                    "head_proof": f"snapshots/{head_filename}"
+                    "snapshot": f"snapshots/{head_filename}" # Backward compatibility
                 }
                 violations_found.append(event_info)
+
+                if on_violation:
+                    try:
+                        on_violation(event_info, job_id, video_path)
+                    except Exception as cb_err:
+                        print(f"[VIDEO ANALYZER CALLBACK ERROR] {cb_err}")
 
                 # Append to CSV
                 with open(csv_path, mode='a', newline='', encoding='utf-8') as f:
@@ -273,7 +312,7 @@ class VideoAnalyzer:
                         extracted_plate,
                         f"{ocr_conf:.2f}",
                         f"{c_conf:.2f}",
-                        snapshot_filename,
+                        head_filename,
                         crop_filename
                     ])
 
