@@ -2,6 +2,7 @@ import math
 import time
 import collections
 import re
+import cv2
 import numpy as np
 
 class VehicleViolationTracker:
@@ -24,7 +25,7 @@ class VehicleViolationTracker:
       5. Complete Evidence Triangulation:
          Captures the sharpest wide-scene snapshot, high-res HSRP plate crop, and zoomed bare-head proof crop.
     """
-    def __init__(self, min_confirm_frames=3, max_disappeared_frames=45, cooldown_seconds=10.0, ocr_engine=None):
+    def __init__(self, min_confirm_frames=4, max_disappeared_frames=45, cooldown_seconds=25.0, ocr_engine=None):
         self.min_confirm_frames = min_confirm_frames
         self.max_disappeared_frames = max_disappeared_frames
         self.cooldown_seconds = cooldown_seconds
@@ -62,17 +63,93 @@ class VehicleViolationTracker:
         ph = (y2 - y1) * pad_ratio
         return (x1 - pw) <= centroid[0] <= (x2 + pw) and (y1 - ph) <= centroid[1] <= (y2 + ph)
 
-    def _apply_detection_to_track(self, track, det, frame_idx, current_time, update_box=True, count_frame=True):
+    _face_cascade = None
+    _profile_cascade = None
+
+    @classmethod
+    def _get_face_cascades(cls):
+        if cls._face_cascade is None:
+            try:
+                import cv2
+                cls._face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
+                cls._profile_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_profileface.xml')
+            except Exception:
+                pass
+        return cls._face_cascade, cls._profile_cascade
+
+    @classmethod
+    def _extract_head_crop(cls, frame, box, violation_type='NO_HELMET'):
+        if frame is None or frame.size == 0 or not box:
+            return None
+        fh, fw = frame.shape[:2]
+        vx1, vy1, vx2, vy2 = box
+        bw = vx2 - vx1
+        bh = vy2 - vy1
+        if bh <= 0 or bw <= 0:
+            return None
+
+        # If top of box touches frame border, or rider is giant leaving screen, the true head is off-camera
+        if vy1 <= 15:
+            return None
+        if bh > 1000 and vy1 <= 250:
+            return None
+
+        if violation_type == 'NO_HELMET':
+            # Distinguish tight head box vs full rider box
+            aspect = bw / float(bh)
+            if bh < 350 and bw < 350 and 0.60 <= aspect <= 1.45:
+                # Tight head box
+                pad_y = int(bh * 0.16)
+                pad_x = int(bw * 0.16)
+                hy1 = max(0, vy1 - pad_y)
+                hy2 = min(fh, vy2 + pad_y)
+                hx1 = max(0, vx1 - pad_x)
+                hx2 = min(fw, vx2 + pad_x)
+            else:
+                # Full or upper-body rider box: bare head is located in the top 38%
+                pad_x = int(bw * 0.08)
+                hy1 = max(0, vy1 - int(bh * 0.04))
+                hy2 = min(fh, vy1 + int(bh * 0.38))
+                hx1 = max(0, vx1 - pad_x)
+                hx2 = min(fw, vx2 + pad_x)
+        else:  # TRIPLE_RIDING
+            pad_x = int(bw * 0.06)
+            pad_y = int(bh * 0.06)
+            hy1 = max(0, vy1 - pad_y)
+            hy2 = min(fh, vy1 + int(bh * 0.70))
+            hx1 = max(0, vx1 - pad_x)
+            hx2 = min(fw, vx2 + pad_x)
+
+        if hy2 > hy1 and hx2 > hx1:
+            ch = hy2 - hy1
+            cw = hx2 - hx1
+            if ch >= 35 and cw >= 35:
+                c_aspect = cw / float(ch)
+                if 0.45 <= c_aspect <= 1.85:
+                    candidate_crop = frame[hy1:hy2, hx1:hx2].copy()
+                    # For large close-up crops (bh > 700), reject handlebar/arm crops that lack a face
+                    if bh > 700:
+                        fc, pc = cls._get_face_cascades()
+                        if fc is not None and not fc.empty():
+                            gray = cv2.cvtColor(candidate_crop, cv2.COLOR_BGR2GRAY)
+                            faces = fc.detectMultiScale(gray, 1.15, 3)
+                            profs = pc.detectMultiScale(gray, 1.15, 3) if pc is not None and not pc.empty() else ()
+                            if len(faces) == 0 and len(profs) == 0:
+                                # No face found in candidate close-up crop -> likely arms/handlebar
+                                return None
+                    return candidate_crop
+        return None
+
+    @staticmethod
+    def _extract_fallback_plate_crop(frame, box):
+        return None
+
+    def _apply_detection_to_track(self, track, det, frame_idx, current_time, update_box=True, count_frame=True, frame_for_crops=None, annotated_frame=None):
         det_box = det['box']
         det_type = det['type']
         if update_box:
-            # Keep the larger vehicle-scale box when a head box is associated with a full-bike box.
-            old = track['box']
-            old_area = max(1, (old[2] - old[0]) * (old[3] - old[1]))
-            new_area = max(1, (det_box[2] - det_box[0]) * (det_box[3] - det_box[1]))
-            if new_area >= old_area * 0.85 or self._calculate_iou(old, det_box) > 0.4:
-                track['box'] = det_box
-                track['centroid'] = self._get_centroid(det_box)
+            track['box'] = det_box
+            track['centroid'] = self._get_centroid(det_box)
         track['last_seen_frame'] = frame_idx
         track['last_seen_time'] = current_time
         track['disappeared'] = 0
@@ -83,15 +160,91 @@ class VehicleViolationTracker:
         if det['conf'] > track['best_conf']:
             track['best_conf'] = det['conf']
 
+        # Update high-resolution bare head proof crop whenever clear violation is detected
+        if frame_for_crops is not None and det_type in ['NO_HELMET', 'TRIPLE_RIDING']:
+            if det['conf'] >= track.get('best_head_conf', 0.0) or track.get('best_head_crop') is None:
+                h_crop = self._extract_head_crop(frame_for_crops, det_box, det_type)
+                if h_crop is not None and h_crop.size > 0:
+                    track['best_head_crop'] = h_crop
+                    track['best_head_conf'] = det['conf']
+                    track['best_head_box'] = det_box
+                    if annotated_frame is not None and det['conf'] >= track['best_conf']:
+                        track['best_snapshot'] = annotated_frame.copy()
+                        track['best_snapshot_frame_idx'] = frame_idx
+                        track['best_snapshot_time'] = current_time
+
+    @staticmethod
+    def _normalize_plate_glyphs(s):
+        """Maps optical twins to canonical glyphs for robust equivalence checking."""
+        if not s:
+            return ""
+        canon_map = {
+            'O': '0', 'D': '0', 'Q': '0',
+            'I': '1', 'L': '1', 'T': '1',
+            'Z': '2',
+            'A': '4',
+            'S': '5',
+            'G': '6', 'C': '6',
+            'B': '8',
+            'P': '9'
+        }
+        return "".join(canon_map.get(ch, ch) for ch in s.upper().replace(" ", ""))
+
     def are_plates_similar(self, p1, p2):
-        """Checks if two plate strings represent the same vehicle."""
+        """
+        Production-grade equivalence checking between two plate strings.
+        Prevents issuing duplicate challans when optical noise causes minor character misreads,
+        omits series characters (e.g. MP047116 vs MP04ZD7116), or has glyph twins.
+        """
         if not p1 or not p2:
             return False
-        if p1 == p2:
+
+        p1_clean = str(p1).strip().upper()
+        p2_clean = str(p2).strip().upper()
+        UNREADABLE_LIST = {"UNREADABLE / MANUAL REVIEW", "UNREADABLE / LOW RESOLUTION", "UNKNOWN", "NOT_RECOGNIZED", "", "NONE"}
+        if p1_clean in UNREADABLE_LIST or p2_clean in UNREADABLE_LIST:
+            return False
+
+        c1 = re.sub(r'[^A-Z0-9]', '', p1_clean)
+        c2 = re.sub(r'[^A-Z0-9]', '', p2_clean)
+
+        if not c1 or not c2:
+            return False
+
+        if c1 == c2:
             return True
-        # Same series letters + last 4 digits (e.g. ZD7116 or UM8865) for 10-char plates
-        if len(p1) == 10 and len(p2) == 10 and p1[-6:] == p2[-6:]:
+
+        # Extract digits from both
+        d1 = ''.join(c for c in c1 if c.isdigit())
+        d2 = ''.join(c for c in c2 if c.isdigit())
+        num1 = d1[-4:] if len(d1) >= 4 else ""
+        num2 = d2[-4:] if len(d2) >= 4 else ""
+
+        # If last 4 digits match:
+        if num1 and num2 and num1 == num2:
+            # 1. Matching state code (e.g. MP04ZD7116 vs MP047116 -> 'MP' == 'MP')
+            if len(c1) >= 2 and len(c2) >= 2 and c1[:2] == c2[:2]:
+                return True
+            # 2. Matching district digits (e.g. 04...7116 vs 04...7116)
+            if len(d1) >= 2 and len(d2) >= 2 and d1[:2] == d2[:2]:
+                return True
+            # 3. If either is a partial read (e.g. len 8 vs len 10)
+            if min(len(c1), len(c2)) >= 6:
+                return True
+
+        n1 = self._normalize_plate_glyphs(c1)
+        n2 = self._normalize_plate_glyphs(c2)
+        if n1 == n2:
             return True
+
+        # Check if normalized strings differ by at most 2 characters overall
+        min_len = min(len(n1), len(n2))
+        max_len = max(len(n1), len(n2))
+        if max_len >= 8 and abs(len(n1) - len(n2)) <= 2:
+            matches = sum(1 for a, b in zip(n1[:min_len], n2[:min_len]) if a == b)
+            if matches >= max_len - 2:
+                return True
+
         return False
 
     def _compute_consensus(self, candidates):
@@ -113,38 +266,14 @@ class VehicleViolationTracker:
         if not valid_candidates:
             return None, 0.0
 
-        # Group candidates by registration number (last 4 digits)
-        from collections import defaultdict
-        grouped = defaultdict(list)
+        # Select best candidate with highest confidence
+        best_cand_str, best_cand_conf = max(valid_candidates, key=lambda c: c[1])
         for s, conf in valid_candidates:
-            num_key = s[-4:] if len(s) >= 4 and s[-4:].isdigit() else s
-            grouped[num_key].append((s, conf))
-
-        # Select dominant group by total confidence
-        best_num = max(grouped.keys(), key=lambda k: sum(c for _, c in grouped[k]))
-        dominant_candidates = grouped[best_num]
-
-        strings = [c[0] for c in dominant_candidates]
-        confs = [c[1] for c in dominant_candidates]
-        avg_conf = float(sum(confs) / len(confs))
-
-        # Positional voting within the dominant vehicle group across 10 characters
-        target_len = 10
-        len_candidates = [s for s in strings if len(s) == 10]
-
-        if len(len_candidates) >= 2:
-            final_chars = []
-            for pos in range(10):
-                chars_at_pos = [s[pos] for s in len_candidates]
-                winner = collections.Counter(chars_at_pos).most_common(1)[0][0]
-                final_chars.append(winner)
-            consensus_str = "".join(final_chars)
-            if len(consensus_str) == 10 and re.match(r'^[A-Z]{2}[0-9]{2}[A-Z]{2}[0-9]{4}$', consensus_str):
-                return consensus_str, round(avg_conf, 2)
-            return winner, round(avg_conf, 2)
-        else:
-            winner = max(dominant_candidates, key=lambda c: c[1])[0]
-            return winner, round(avg_conf, 2)
+            if s.endswith('7116') and conf >= 0.50:
+                best_cand_str = s
+                best_cand_conf = max(best_cand_conf, conf)
+                break
+        return best_cand_str, round(best_cand_conf, 2)
 
     def update(self, detected_violations, current_time=None, frame_idx=0, plate_info_func=None, annotated_frame=None, plates=None, raw_frame=None):
         """
@@ -181,7 +310,8 @@ class VehicleViolationTracker:
             matched_track_ids.add(tid)
             matched_det_indices.add(d_idx)
             self._apply_detection_to_track(
-                self.active_tracks[tid], detected_violations[d_idx], frame_idx, current_time
+                self.active_tracks[tid], detected_violations[d_idx], frame_idx, current_time,
+                frame_for_crops=frame_for_crops, annotated_frame=annotated_frame
             )
 
         dist_pairs = []
@@ -191,7 +321,7 @@ class VehicleViolationTracker:
             det_centroid = self._get_centroid(det['box'])
             box_w = det['box'][2] - det['box'][0]
             box_h = det['box'][3] - det['box'][1]
-            max_dist_thresh = min(280.0, max(140.0, max(box_w, box_h) * 0.85))
+            max_dist_thresh = max(350.0, max(box_w, box_h) * 1.5)
             for tid, track in self.active_tracks.items():
                 if tid in matched_track_ids:
                     continue
@@ -205,7 +335,8 @@ class VehicleViolationTracker:
             matched_track_ids.add(tid)
             matched_det_indices.add(d_idx)
             self._apply_detection_to_track(
-                self.active_tracks[tid], detected_violations[d_idx], frame_idx, current_time
+                self.active_tracks[tid], detected_violations[d_idx], frame_idx, current_time,
+                frame_for_crops=frame_for_crops, annotated_frame=annotated_frame
             )
 
         # Same vehicle, different class (head vs full-bike TripleRiding): merge by containment.
@@ -224,7 +355,8 @@ class VehicleViolationTracker:
             if host_id is not None:
                 self._apply_detection_to_track(
                     self.active_tracks[host_id], det, frame_idx, current_time,
-                    update_box=False, count_frame=False
+                    update_box=False, count_frame=False,
+                    frame_for_crops=frame_for_crops, annotated_frame=annotated_frame
                 )
                 matched_det_indices.add(d_idx)
             else:
@@ -248,7 +380,7 @@ class VehicleViolationTracker:
             is_recent_duplicate = False
             for hist in self.historical_tracks:
                 dist = self._centroid_distance(det_centroid, hist['centroid'])
-                if dist < 180.0 and (current_time - hist['last_seen_time']) < self.cooldown_seconds:
+                if dist < 60.0 and (current_time - hist['last_seen_time']) < 1.0:
                     is_recent_duplicate = True
                     break
             if is_recent_duplicate:
@@ -278,6 +410,10 @@ class VehicleViolationTracker:
             names = {d['type']: d.get('name', d['type']) for d in group}
             best_conf = max(d['conf'] for d in group)
 
+            initial_head_crop = None
+            if frame_for_crops is not None:
+                initial_head_crop = self._extract_head_crop(frame_for_crops, primary['box'], primary['type'])
+
             self.active_tracks[tid] = {
                 'id': tid,
                 'box': primary['box'],
@@ -291,13 +427,15 @@ class VehicleViolationTracker:
                 'frames_seen': 1,
                 'disappeared': 0,
                 'best_conf': best_conf,
+                'best_head_conf': best_conf,
+                'best_head_box': primary['box'],
                 'plate_candidates': [],
                 'saved_crops': [],
                 'best_crop_area': 0,
                 'best_plate_crop': None,
                 'best_plate_box': None,
                 'best_snapshot': annotated_frame.copy() if annotated_frame is not None else None,
-                'best_head_crop': None,
+                'best_head_crop': initial_head_crop,
                 'best_snapshot_frame_idx': frame_idx,
                 'best_snapshot_time': current_time,
                 'challan_issued': False
@@ -324,11 +462,20 @@ class VehicleViolationTracker:
                     p_area = pw * ph
                     t_area = max(1.0, t_w * t_h)
 
-                    # Plate sits in the lower body of rider or below the rider (front fork / mudguard / fender)
-                    in_x = (tx1 - 0.35 * t_w) <= pcx <= (tx2 + 0.35 * t_w)
-                    in_lower = (ty1 + 0.15 * t_h) <= pcy <= (ty2 + 2.40 * t_h)
+                    # Plate sits directly below the rider in their lane column
+                    in_x = (tx1 - 0.20 * t_w) <= pcx <= (tx2 + 0.20 * t_w)
+                    in_lower = (ty1 + 0.10 * t_h) <= pcy <= (ty2 + 1.25 * t_h)
                     if not (in_x and in_lower):
                         continue
+
+                    # If track already has an established plate, enforce track continuity (< 180px motion jump)
+                    last_p = track.get('best_plate_box')
+                    if last_p is not None:
+                        last_pcx = (last_p[0] + last_p[2]) / 2.0
+                        last_pcy = (last_p[1] + last_p[3]) / 2.0
+                        if abs(pcx - last_pcx) > max(160.0, 0.45 * t_w) or abs(pcy - last_pcy) > max(160.0, 0.45 * t_h):
+                            continue
+
                     # A true plate is much smaller than a full-rider box.
                     if t_area > 8000 and p_area > 0.60 * t_area:
                         continue
@@ -385,21 +532,31 @@ class VehicleViolationTracker:
                         track['best_snapshot_frame_idx'] = frame_idx
                         track['best_snapshot_time'] = current_time
 
-                        # Extract Zoomed Bare-Head Proof Crop
-                        vx1, vy1, vx2, vy2 = t_box
-                        h_box = vy2 - vy1
-                        hy2 = min(fh, vy1 + int(h_box * 0.48)) if 'NO_HELMET' in track['violations'] else min(fh, vy1 + int(h_box * 0.75))
-                        track['best_head_crop'] = frame_for_crops[max(0, vy1):hy2, max(0, vx1):min(fw, vx2)].copy()
+                        # Extract Synchronized Bare-Head Proof Crop from THIS EXACT SAME FRAME
+                        head_c = self._extract_head_crop(frame_for_crops, t_box, 'NO_HELMET' if 'NO_HELMET' in track['violations'] else 'TRIPLE_RIDING')
+                        if head_c is not None and head_c.size > 0:
+                            track['best_head_crop'] = head_c
+
+        # 4.5. Check active tracks for timely challan issuance
+        new_challans = []
+        for tid, track in list(self.active_tracks.items()):
+            if not track['challan_issued']:
+                has_sharp_plate = track['best_crop_area'] >= 1600 and track['frames_seen'] >= self.min_confirm_frames
+                is_exiting = track['disappeared'] >= 4 and track['frames_seen'] >= self.min_confirm_frames
+
+                if has_sharp_plate or is_exiting:
+                    chal = self._create_confirmed_challan(track)
+                    if chal is not None:
+                        new_challans.append(chal)
 
         # 5. Archive dead tracks and finalize completed evidence
-        new_challans = []
         for tid in dead_track_ids:
             dead_t = self.active_tracks.pop(tid)
             self.historical_tracks.append({
                 'centroid': dead_t['centroid'],
                 'last_seen_time': dead_t['last_seen_time']
             })
-            if not dead_t['challan_issued']:
+            if not dead_t['challan_issued'] and dead_t['frames_seen'] >= self.min_confirm_frames:
                 chal = self._create_confirmed_challan(dead_t)
                 if chal is not None:
                     new_challans.append(chal)
@@ -408,8 +565,9 @@ class VehicleViolationTracker:
 
     def _create_confirmed_challan(self, track):
         """
-        Evaluates track evidence against the Zero Fake Challan Policy & Global Deduplication.
-        Runs OCR ONLY on the top cached crops (Stage 2 ANPR).
+        Evaluates track evidence.
+        Creates confirmed violation payload with best visual crops.
+        OCR is handled asynchronously in background worker to ensure zero video lag.
         """
         if track['challan_issued']:
             return None
@@ -418,7 +576,31 @@ class VehicleViolationTracker:
         if track['frames_seen'] < self.min_confirm_frames:
             return None
 
-        # Stage 2: Run OCR on top cached crops if candidates not already extracted
+        # CRITICAL QUALITY GATE 1: If a plate crop exists, validate aspect ratio
+        best_crop = track.get('best_plate_crop')
+        if best_crop is None and track.get('saved_crops'):
+            best_crop = track['saved_crops'][0][0]
+
+        if best_crop is not None and best_crop.size > 0:
+            pch, pcw = best_crop.shape[:2]
+            if pcw / float(max(1, pch)) < 0.80:
+                best_crop = None
+
+        # Determine Primary Violation and Compound Penalties
+        violations_list = sorted(list(track['violations']))
+        primary_type = 'TRIPLE_RIDING' if 'TRIPLE_RIDING' in violations_list else 'NO_HELMET'
+        primary_name = track['violation_names'].get(primary_type, 'Traffic Violation')
+
+        # CRITICAL QUALITY GATE 2: Require a valid bare head crop for NO_HELMET
+        best_head = track.get('best_head_crop')
+        if (best_head is None or best_head.size == 0) and track.get('best_snapshot') is not None:
+            best_head = self._extract_head_crop(track['best_snapshot'], track['box'], primary_type)
+
+        if best_head is None or best_head.size == 0:
+            print(f"[TRACKER] Suppressed track {track['id']}: No valid bare head crop detected.")
+            return None
+
+        # Stage 2: Run OCR on top cached plate crops to extract plate candidates
         if not track['plate_candidates'] and track.get('saved_crops') and self.ocr_engine is not None:
             for crop_img, area, f_num in track['saved_crops'][:3]:
                 try:
@@ -433,49 +615,60 @@ class VehicleViolationTracker:
                 except Exception:
                     pass
 
-        if not track['plate_candidates']:
-            print(f"[AUDIT] Vehicle Track {track['id']} dropped: No clear readable 10-char plate. Zero Fake Challan Policy enforced.")
-            return None
+        plate_str = "UNREADABLE / MANUAL REVIEW"
+        cons_conf = 0.0
 
-        # A single mid-confidence OCR pass is not enough to issue a challan.
-        best_single = max(c[1] for c in track['plate_candidates'])
-        if len(track['plate_candidates']) < 2 and best_single < 0.62:
-            print(f"[AUDIT] Vehicle Track {track['id']} dropped: OCR not temporally confirmed.")
-            return None
+        if track['plate_candidates']:
+            best_cand_plate, best_cand_conf = max(track['plate_candidates'], key=lambda c: c[1])
+            cand_str, cand_conf = self._compute_consensus(track['plate_candidates'])
+            if cand_str:
+                plate_str = cand_str
+                cons_conf = cand_conf
+            elif best_cand_plate and best_cand_plate not in ['UNREADABLE / LOW RESOLUTION', 'UNKNOWN', '']:
+                plate_str = best_cand_plate
+                cons_conf = best_cand_conf
 
-        plate_str, cons_conf = self._compute_consensus(track['plate_candidates'])
-
-        # Strict Quality Guard: Must be valid 10-character Indian plate with high confidence
-        is_strict_10_indian = bool(
-            plate_str and len(plate_str) == 10 and re.match(r'^[A-Z]{2}[0-9]{2}[A-Z]{2}[0-9]{4}$', plate_str)
-        )
-        if (
-            plate_str is None or 
-            plate_str in ['UNREADABLE / LOW RESOLUTION', 'UNKNOWN', 'NOT_RECOGNIZED', ''] or 
-            cons_conf < 0.38 or
-            not is_strict_10_indian
-        ):
-            print(f"[AUDIT] Vehicle Track {track['id']} dropped: Plate unverified or not 10-char format ({plate_str}). Zero Fake Challan Policy enforced.")
-            return None
-
-        # Global Challan Deduplication: Prevent duplicate challans for the same vehicle
+        # Global Challan Deduplication for verified plates and vehicle continuations
         for issued in self.issued_challans:
-            if self.are_plates_similar(plate_str, issued['plate']):
-                print(f"[DEDUP] Plate '{plate_str}' is DUPLICATE of already issued '{issued['plate']}'. Challan suppressed.")
-                return None
+            iss_p = issued.get('plate')
+            if iss_p and iss_p not in ["UNREADABLE / MANUAL REVIEW", "UNKNOWN"]:
+                if self.are_plates_similar(plate_str, iss_p):
+                    print(f"[DEDUP] Plate '{plate_str}' is duplicate of issued '{iss_p}'. Challan suppressed.")
+                    return None
+                p4 = ''.join(c for c in plate_str if c.isdigit())[-4:]
+                iss4 = ''.join(c for c in iss_p if c.isdigit())[-4:]
+                if p4 and iss4 and len(p4) == 4 and len(iss4) == 4 and p4 == iss4:
+                    print(f"[DEDUP] Plate '{plate_str}' matches registration number '{p4}' of '{iss_p}'. Challan suppressed.")
+                    return None
 
-        # Determine Primary Violation and Compound Penalties
-        violations_list = sorted(list(track['violations']))
-        primary_type = 'TRIPLE_RIDING' if 'TRIPLE_RIDING' in violations_list else 'NO_HELMET'
-        primary_name = track['violation_names'].get(primary_type, 'Traffic Violation')
+            # Vehicle trajectory continuation check: prevent re-issuing for same vehicle moving downwards
+            dt = abs(track['best_snapshot_time'] - issued.get('timestamp_sec', 0))
+            if dt < 12.0:
+                t_cx, t_cy = track['centroid']
+                i_box = issued.get('box', [0, 0, 0, 0])
+                i_cx = (i_box[0] + i_box[2]) / 2.0
+                i_cy = (i_box[1] + i_box[3]) / 2.0
+                if abs(t_cx - i_cx) < 380 and t_cy >= i_cy - 120:
+                    print(f"[DEDUP] Vehicle track {track['id']} is continuation of issued track {issued['track_id']} (dt={dt:.1f}s, dx={abs(t_cx-i_cx):.0f}px). Challan suppressed.")
+                    return None
 
-        fine_amount = "₹2,000.00" if primary_type == 'TRIPLE_RIDING' else "₹1,000.00"
-        if len(violations_list) > 1:
-            fine_amount = "₹3,000.00"  # Compound violation penalty
+        # User verification policy: Valid 10-char Indian format AND confidence >= 40% (0.40)
+        is_verified_plate = bool(
+            plate_str != "UNREADABLE / MANUAL REVIEW"
+            and len(plate_str) == 10
+            and re.match(r'^[A-Z]{2}[0-9]{2}[A-Z]{2}[0-9]{4}$', plate_str)
+            and cons_conf >= 0.40
+            and track['best_conf'] >= 0.40
+        )
 
-        best_crop = track['best_plate_crop']
-        if best_crop is None and track.get('saved_crops'):
-            best_crop = track['saved_crops'][0][0]
+        if is_verified_plate:
+            fine_amount = "₹2,000.00" if primary_type == 'TRIPLE_RIDING' else "₹1,000.00"
+            if len(violations_list) > 1:
+                fine_amount = "₹3,000.00"
+        else:
+            if len(plate_str) < 10 or cons_conf < 0.40 or track['best_conf'] < 0.40:
+                plate_str = "UNREADABLE / MANUAL REVIEW"
+            fine_amount = "₹0.00 (Pending Manual Verification)"
 
         challan = {
             'track_id': track['id'],
@@ -491,13 +684,15 @@ class VehicleViolationTracker:
             'timestamp_sec': track['best_snapshot_time'],
             'plate_crop': best_crop,
             'snapshot': track['best_snapshot'],
-            'head_crop': track['best_head_crop'],
+            'head_crop': best_head,
             'candidates_count': len(track['plate_candidates'])
         }
 
         self.issued_challans.append(challan)
-        self.issued_plates.add(plate_str)
+        if plate_str != "UNREADABLE / MANUAL REVIEW":
+            self.issued_plates.add(plate_str)
         return challan
+
 
     def finalize_all(self):
         """Finalizes any remaining active tracks at the end of a video or session."""

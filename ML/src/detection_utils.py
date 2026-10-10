@@ -29,34 +29,71 @@ def _scale_xyxy(xyxy, scale_x, scale_y, frame_w, frame_h):
     return [x1, y1, x2, y2]
 
 
-def _is_oversized_rider(box, frame_w, frame_h):
-    """Drop boxes that cover virtually the whole frame (glitch boxes), while keeping close-up riders."""
+def _is_invalid_rider_box(box, frame_w, frame_h, conf=1.0):
+    """
+    Drop spurious rider boxes:
+      1. Glitch boxes that cover virtually the whole frame.
+      2. Boundary clipping artifacts where only an arm, elbow, or partial body is entering/exiting.
+      3. Implausible aspect ratios for a human rider on a two-wheeler.
+    """
     x1, y1, x2, y2 = box
     bw, bh = x2 - x1, y2 - y1
+    if bw <= 0 or bh <= 0:
+        return True
+
     area = bw * bh
     frame_area = max(1, frame_w * frame_h)
+
+    # 1. Dropping oversized glitch boxes
     if area / frame_area > 0.75:
         return True
     if bw > 0.85 * frame_w and bh > 0.85 * frame_h:
         return True
-    if bw / float(max(1, bh)) < 0.08:
+
+    # 2. Too small to be a discernible violator
+    if bh < 45 or bw < 25:
         return True
+
+    aspect = bw / float(max(1, bh))
+    # A human rider on a bike cannot be a thin vertical line (< 0.20) or flat horizontal strip (> 2.8)
+    if aspect < 0.20 or aspect > 2.8:
+        return True
+
+    # 3. Frame boundary clipping filter:
+    # If the box touches the frame edge (x1 <= 8, x2 >= frame_w - 8, y1 <= 8), only a partial
+    # limb/arm or truncated vehicle is in view. Drop until they properly enter the frame.
+    touches_side_border = (x1 <= 8) or (x2 >= frame_w - 8)
+    touches_top_border = (y1 <= 8)
+
+    if touches_side_border:
+        # Thin sliver on the edge (e.g. arm entering the screen: aspect < 0.38)
+        if aspect < 0.38 or bw < 0.07 * frame_w:
+            return True
+        if conf < 0.40:
+            return True
+
+    if touches_top_border and bh < 0.15 * frame_h and aspect > 1.5:
+        return True
+
     return False
 
 
-def _is_plausible_plate(box, frame_w, frame_h):
-    """Validates plate dimensions including 2-line square plates and wide 1-line plates."""
+def _is_plausible_plate(box, frame_w, frame_h, is_single_image=False):
+    """Validates plate dimensions including 2-line square plates, wide 1-line plates, and close-ups."""
     x1, y1, x2, y2 = box
     pw, ph = x2 - x1, y2 - y1
-    if pw < 20 or ph < 10:
+    if pw < 15 or ph < 8:
         return False
-    if pw > 0.40 * frame_w or ph > 0.28 * frame_h:
+    max_w_ratio = 0.96 if is_single_image else 0.55
+    max_h_ratio = 0.85 if is_single_image else 0.40
+    if pw > max_w_ratio * frame_w or ph > max_h_ratio * frame_h:
         return False
     aspect = pw / float(max(1, ph))
-    # 2-line bike plates range from 0.80 to 1.5; wide plates range up to 6.0
-    if aspect < 0.80 or aspect > 6.0:
+    # 2-line bike plates range from 0.70 to 1.6; wide plates range up to 6.5
+    if aspect < 0.70 or aspect > 6.5:
         return False
     return True
+
 
 
 def _resolve_helmet_conflicts(no_helmet, helmet_ok):
@@ -77,7 +114,7 @@ def _resolve_helmet_conflicts(no_helmet, helmet_ok):
     return no_helmet, helmet_ok
 
 
-def parse_yolo_boxes(result, class_names, frame_w, frame_h, scale_x=1.0, scale_y=1.0):
+def parse_yolo_boxes(result, class_names, frame_w, frame_h, scale_x=1.0, scale_y=1.0, is_single_image=False):
     """
     Convert a Ultralytics result into plates / violations / helmet-ok lists.
     Coordinates are mapped back onto the original frame.
@@ -102,16 +139,16 @@ def parse_yolo_boxes(result, class_names, frame_w, frame_h, scale_x=1.0, scale_y
         item = {"box": box, "conf": conf, "cls_name": cls_name}
 
         if cls_name in PLATE_CLASSES:
-            if _is_plausible_plate(box, frame_w, frame_h):
+            if _is_plausible_plate(box, frame_w, frame_h, is_single_image=is_single_image):
                 plates.append(item)
         elif cls_name in NO_HELMET_CLASSES:
-            if not _is_oversized_rider(box, frame_w, frame_h):
+            if not _is_invalid_rider_box(box, frame_w, frame_h, conf=conf):
                 no_helmet.append({**item, "type": "NO_HELMET", "name": "No Helmet"})
         elif cls_name in TRIPLE_CLASSES:
-            if not _is_oversized_rider(box, frame_w, frame_h):
+            if not _is_invalid_rider_box(box, frame_w, frame_h, conf=conf):
                 triple.append({**item, "type": "TRIPLE_RIDING", "name": "Triple Riding"})
         elif cls_name in HELMET_OK_CLASSES:
-            if not _is_oversized_rider(box, frame_w, frame_h):
+            if not _is_invalid_rider_box(box, frame_w, frame_h, conf=conf):
                 helmet_ok.append(item)
 
     no_helmet, helmet_ok = _resolve_helmet_conflicts(no_helmet, helmet_ok)
