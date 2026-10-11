@@ -7,6 +7,7 @@ import queue
 import math
 import threading
 import cv2
+import uuid
 import numpy as np
 from ultralytics import YOLO
 
@@ -101,7 +102,7 @@ class RealtimeViolationDetector:
                     "Plate_Number", 
                     "OCR_Confidence", 
                     "Model_Confidence", 
-                    "Snapshot_File", 
+                    "Head_Proof_File", 
                     "Plate_Crop_File"
                 ])
 
@@ -165,46 +166,91 @@ class RealtimeViolationDetector:
                 crop_rel_path = ""
                 crop_filename = ""
 
-                # Save plate crop and fallback to direct OCR only if consensus plate missing
-                if plate_crop is not None and plate_crop.size > 0:
-                    crop_filename = f"plate_{file_prefix}.jpg"
-                    crop_save_path = os.path.join(self.crops_dir, crop_filename)
-                    cv2.imwrite(crop_save_path, plate_crop)
-                    crop_rel_path = f"plate_crops/{crop_filename}"
-                    if extracted_plate in ["UNKNOWN", "", None]:
-                        extracted_plate, ocr_conf = self.ocr_engine.extract_plate_text(plate_crop)
-
-                # Strict Quality & Verification Policy: Plate MUST be valid 10-character Indian plate format
-                import re
-                is_verified = (
-                    extracted_plate not in ["UNREADABLE / LOW RESOLUTION", "UNKNOWN", "NOT_RECOGNIZED"]
-                    and len(extracted_plate) == 10
-                    and bool(re.match(r'^[A-Z]{2}[0-9]{2}[A-Z]{2}[0-9]{4}$', extracted_plate))
-                    and ocr_conf >= 0.40
-                )
-                if not is_verified:
-                    print(f"[POLICY ENFORCED] Plate unreadable/invalid format ({extracted_plate}) -> Challan dropped. Zero fake challans.")
+                # Require valid bare head crop
+                head_crop = task.get("head_crop")
+                if head_crop is None or head_crop.size == 0:
+                    print(f"[ASYNC OCR] Suppressed violation task: No valid head proof crop.")
                     continue
 
-                self.plates_logged += 1
-                penalty_str = "₹2,000.00" if violation_type == 'TRIPLE_RIDING' else "₹1,000.00"
-                status_str = "OFFICIAL E-CHALLAN ISSUED"
+                # Save plate crop if available (horizontal rectangular crop)
+                if plate_crop is not None and plate_crop.size > 0:
+                    pch, pcw = plate_crop.shape[:2]
+                    if pcw / float(max(1, pch)) >= 0.80:
+                        crop_filename = f"plate_{file_prefix}.jpg"
+                        crop_save_path = os.path.join(self.crops_dir, crop_filename)
+                        cv2.imwrite(crop_save_path, plate_crop)
+                        crop_rel_path = f"plate_crops/{crop_filename}"
+                        if extracted_plate in ["UNKNOWN", "", None, "UNREADABLE / MANUAL REVIEW"]:
+                            extracted_plate, ocr_conf = self.ocr_engine.extract_plate_text(plate_crop)
 
-                # Save Full Snapshot
-                snapshot_filename = f"violation_{file_prefix}_{violation_type}.jpg"
-                snapshot_save_path = os.path.join(self.snapshots_dir, snapshot_filename)
-                cv2.imwrite(snapshot_save_path, snapshot_frame)
-                snapshot_rel_path = f"snapshots/{snapshot_filename}"
+                raw_ocr_plate = str(extracted_plate or '').strip()
 
-                # Save Head / Offense Proof Crop
-                head_crop = task.get("head_crop")
-                head_rel_path = ""
-                if head_crop is not None and head_crop.size > 0:
-                    head_filename = f"head_proof_{file_prefix}.jpg"
-                    cv2.imwrite(os.path.join(self.snapshots_dir, head_filename), head_crop)
-                    head_rel_path = f"snapshots/{head_filename}"
+                # Verification Policy: Valid 10-character Indian plate AND OCR confidence >= 0.40 AND Model confidence >= 0.40
+                import re
+                is_verified = (
+                    raw_ocr_plate not in ["UNREADABLE / LOW RESOLUTION", "UNKNOWN", "NOT_RECOGNIZED", "UNREADABLE / MANUAL REVIEW", ""]
+                    and len(raw_ocr_plate) == 10
+                    and bool(re.match(r'^[A-Z]{2}[0-9]{2}[A-Z]{2}[0-9]{4}$', raw_ocr_plate))
+                    and ocr_conf >= 0.40
+                    and model_conf >= 0.40
+                )
 
-                # Append to CSV
+                if is_verified:
+                    self.plates_logged += 1
+                    penalty_str = "₹2,000.00" if violation_type == 'TRIPLE_RIDING' else "₹1,000.00"
+                    status_str = "OFFICIAL E-CHALLAN ISSUED"
+                    final_plate = raw_ocr_plate
+                else:
+                    final_plate = "UNREADABLE / MANUAL REVIEW"
+                    penalty_str = "₹0.00 (Pending Manual Verification)"
+                    status_str = "PENDING MANUAL REVIEW"
+
+                # Multi-level Deduplication check against recent violations
+                # Check BOTH raw_ocr_plate and final_plate so partial reads (e.g. MP047116 matching MP04ZD7116) are deduplicated
+                p_digits = ''.join(c for c in raw_ocr_plate if c.isdigit())
+                p4 = p_digits[-4:] if len(p_digits) >= 4 else ""
+
+                is_dup = False
+                for prev in self.recent_violations:
+                    prev_p = str(prev.get('plate', '')).strip()
+                    prev_digits = ''.join(c for c in prev_p if c.isdigit())
+                    prev_p4 = prev_digits[-4:] if len(prev_digits) >= 4 else ""
+
+                    matches_plate = (
+                        (raw_ocr_plate and prev_p and prev_p not in ["UNREADABLE / MANUAL REVIEW", "UNKNOWN"] and self.tracker.are_plates_similar(raw_ocr_plate, prev_p)) or
+                        (p4 and prev_p4 and len(p4) == 4 and len(prev_p4) == 4 and p4 == prev_p4)
+                    )
+
+                    if matches_plate:
+                        prev_c = int(str(prev.get('ocr_conf', '0%')).replace('%', '')) if str(prev.get('ocr_conf', '0%')).replace('%', '').isdigit() else 0
+                        new_c = int(ocr_conf * 100)
+                        if (prev.get('status') != "OFFICIAL E-CHALLAN ISSUED" and is_verified) or (new_c > prev_c and is_verified):
+                            prev['plate'] = final_plate
+                            prev['ocr_conf'] = f"{int(ocr_conf * 100)}%"
+                            prev['fine_amount'] = penalty_str
+                            prev['status'] = status_str
+                            if crop_rel_path:
+                                prev['crop'] = crop_rel_path
+                            print(f"[DEDUP-UPGRADE] Upgraded previous violation with verified plate {final_plate}")
+                        else:
+                            print(f"[DEDUP] Plate {raw_ocr_plate} matches existing violation {prev_p}. Duplicate suppressed.")
+                        is_dup = True
+                        break
+
+                if is_dup:
+                    continue
+
+                extracted_plate = final_plate
+
+                # 2-IMAGE PIPELINE:
+                # 1. Bare Head / Offense Proof Crop
+                head_filename = f"head_proof_{file_prefix}.jpg"
+                head_rel_path = f"snapshots/{head_filename}"
+                cv2.imwrite(os.path.join(self.snapshots_dir, head_filename), head_crop)
+
+                # 2. Number Plate Crop is already saved as crop_filename / crop_rel_path above
+
+                # Append to CSV with 2 evidence files (Head Proof & Plate Crop)
                 with open(self.csv_log_path, mode='a', newline='', encoding='utf-8') as f:
                     writer = csv.writer(f)
                     writer.writerow([
@@ -213,11 +259,11 @@ class RealtimeViolationDetector:
                         extracted_plate,
                         f"{ocr_conf:.2f}",
                         f"{model_conf:.2f}",
-                        snapshot_filename,
+                        head_filename,
                         crop_filename
                     ])
 
-                # Update in-memory recent violations list for web UI
+                # Update in-memory recent violations list for web UI (2 images only)
                 event_data = {
                     "id": len(self.recent_violations) + 1,
                     "timestamp": timestamp_str,
@@ -227,9 +273,9 @@ class RealtimeViolationDetector:
                     "model_conf": f"{int(model_conf * 100)}%",
                     "fine_amount": penalty_str,
                     "status": status_str,
-                    "snapshot": snapshot_rel_path,
+                    "head_proof": head_rel_path,
                     "crop": crop_rel_path,
-                    "head_proof": head_rel_path or snapshot_rel_path
+                    "snapshot": head_rel_path # Backward compatibility alias pointing to head proof
                 }
                 self.recent_violations.insert(0, event_data)
                 if len(self.recent_violations) > 50:
@@ -250,7 +296,7 @@ class RealtimeViolationDetector:
             except Exception:
                 pass
 
-    def process_frame(self, frame):
+    def process_frame(self, frame, is_replay=False):
         """
         Process a single live video frame:
           1. Runs YOLOv8
@@ -271,52 +317,42 @@ class RealtimeViolationDetector:
             self.fps_frame_count = 0
             self.fps_timer = now
 
-        # Stride: YOLO every other frame for FPS. Do NOT re-feed stale boxes into the tracker —
-        # frozen coordinates on a moving vehicle produce wrong plate crops and duplicate IDs.
-        run_infer = (self.total_frames % 2 == 1) or (not hasattr(self, '_last_plates'))
-        if run_infer:
-            infer_w = 960 if w > 960 else w
-            infer_h = int(h * (infer_w / float(w)))
-            if w > 960:
-                small_frame = cv2.resize(frame, (infer_w, infer_h), interpolation=cv2.INTER_LINEAR)
-                scale_x = w / float(infer_w)
-                scale_y = h / float(infer_h)
-            else:
-                small_frame = frame
-                scale_x = 1.0
-                scale_y = 1.0
-
-            results = self.model.predict(
-                source=small_frame,
-                conf=self.conf_threshold,
-                imgsz=640,
-                iou=0.50,
-                verbose=False
-            )
-            plates, detected_violations, normal_riders = parse_yolo_boxes(
-                results[0], self.class_names, w, h, scale_x, scale_y
-            )
-            self._last_plates = plates
-            self._last_detected_violations = detected_violations
-            self._last_normal_riders = normal_riders
+        # Run full YOLO detection and tracker on every frame for maximum detection accuracy
+        infer_w = 960 if w > 960 else w
+        infer_h = int(h * (infer_w / float(w)))
+        if w > 960:
+            small_frame = cv2.resize(frame, (infer_w, infer_h), interpolation=cv2.INTER_LINEAR)
+            scale_x = w / float(infer_w)
+            scale_y = h / float(infer_h)
         else:
-            plates = getattr(self, '_last_plates', [])
-            detected_violations = getattr(self, '_last_detected_violations', [])
-            normal_riders = getattr(self, '_last_normal_riders', [])
+            small_frame = frame
+            scale_x = 1.0
+            scale_y = 1.0
+
+        results = self.model.predict(
+            source=small_frame,
+            conf=self.conf_threshold,
+            imgsz=640,
+            iou=0.50,
+            verbose=False
+        )
+        plates, detected_violations, normal_riders = parse_yolo_boxes(
+            results[0], self.class_names, w, h, scale_x, scale_y
+        )
+        self._last_plates = plates
+        self._last_detected_violations = detected_violations
+        self._last_normal_riders = normal_riders
 
         annotated = frame.copy()
 
-        if run_infer:
-            confirmed_challans = self.tracker.update(
-                detected_violations=detected_violations,
-                current_time=now,
-                frame_idx=self.total_frames,
-                annotated_frame=annotated,
-                plates=plates,
-                raw_frame=frame
-            )
-        else:
-            confirmed_challans = []
+        confirmed_challans = self.tracker.update(
+            detected_violations=detected_violations,
+            current_time=now,
+            frame_idx=self.total_frames,
+            annotated_frame=annotated,
+            plates=plates,
+            raw_frame=frame
+        )
 
         # Draw Bounding Boxes on annotated frame first
         for r in normal_riders:
@@ -341,12 +377,34 @@ class RealtimeViolationDetector:
             cv2.putText(annotated, badge_text, (x1 + 4, y1 - 6),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
 
-        # Process Confirmed Challans
+        # Process Confirmed Challans with Global Deduplication
+        queued_batch_plates = []
         for chal in confirmed_challans:
             c_box = chal['box']
             c_type = chal['type']
             c_name = chal['name']
             c_conf = chal['conf']
+            chal_plate = chal.get('plate')
+
+            # Suppress duplicate violation if already recorded or in current batch (only for real plates)
+            is_real = chal_plate not in ["UNREADABLE / MANUAL REVIEW", "UNKNOWN", "NOT_RECOGNIZED", "", None]
+            if is_real and (
+                any(self.tracker.are_plates_similar(chal_plate, prev.get('plate')) for prev in self.recent_violations if prev.get('plate') not in ["UNREADABLE / MANUAL REVIEW", "UNKNOWN", "NOT_RECOGNIZED", "", None]) or \
+                any(self.tracker.are_plates_similar(chal_plate, qp) for qp in queued_batch_plates if qp not in ["UNREADABLE / MANUAL REVIEW", "UNKNOWN", "NOT_RECOGNIZED", "", None])
+            ):
+                print(f"[DEDUP] Duplicate violation suppressed for plate {chal_plate}")
+                continue
+
+            if is_real:
+                queued_batch_plates.append(chal_plate)
+
+            best_plate_crop = chal.get('plate_crop')
+            best_snapshot = chal.get('snapshot') if chal.get('snapshot') is not None else annotated.copy()
+            best_head_crop = chal.get('head_crop')
+
+            # Suppress if missing valid head proof crop
+            if best_head_crop is None or best_head_crop.size == 0:
+                continue
 
             self.total_violations += 1
             if c_type == 'NO_HELMET':
@@ -358,13 +416,11 @@ class RealtimeViolationDetector:
             self.alert_expiry = time.time() + 2.5
             self._play_alert_sound()
 
-            best_plate_crop = chal.get('plate_crop')
-            best_snapshot = chal.get('snapshot') if chal.get('snapshot') is not None else annotated.copy()
-            best_head_crop = chal.get('head_crop')
-
-            # Capture exact current timestamp and snapshot right now
+            # Capture exact current timestamp and unique collision-free prefix
             timestamp_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            file_prefix = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:19]
+            trk_id = chal.get('track_id', 0)
+            salt = uuid.uuid4().hex[:6]
+            file_prefix = f"{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}_t{trk_id}_{salt}"
 
             # Queue async evidence logging with pre-verified consensus plate
             self.async_queue.put({
@@ -439,22 +495,44 @@ class RealtimeViolationDetector:
     def flush_remaining_challans(self):
         """Flushes and issues challans for all remaining completed active tracks when stream stops/finishes."""
         confirmed_challans = self.tracker.finalize_all()
+        flushed_count = 0
         for chal in confirmed_challans:
             c_type = chal['type']
             c_name = chal['name']
             c_conf = chal['conf']
+            chal_plate = chal.get('plate')
+
+            # Suppress duplicate violation on flush (only for real plates)
+            is_real = chal_plate not in ["UNREADABLE / MANUAL REVIEW", "UNKNOWN", "NOT_RECOGNIZED", "", None]
+            if is_real:
+                chal_digits = ''.join(c for c in str(chal_plate) if c.isdigit())
+                cp4 = chal_digits[-4:] if len(chal_digits) >= 4 else ""
+                if any(
+                    self.tracker.are_plates_similar(chal_plate, prev.get('plate')) or
+                    (cp4 and len(cp4) == 4 and ''.join(c for c in str(prev.get('plate', '')) if c.isdigit())[-4:] == cp4)
+                    for prev in self.recent_violations
+                ):
+                    print(f"[DEDUP] Duplicate violation suppressed on flush for plate {chal_plate}")
+                    continue
+
+            best_plate_crop = chal.get('plate_crop')
+            best_snapshot = chal.get('snapshot')
+            best_head_crop = chal.get('head_crop')
+
+            if best_head_crop is None or best_head_crop.size == 0:
+                continue
+
+            flushed_count += 1
             self.total_violations += 1
             if c_type == 'NO_HELMET':
                 self.no_helmet_count += 1
             elif c_type == 'TRIPLE_RIDING':
                 self.triple_riding_count += 1
 
-            best_plate_crop = chal.get('plate_crop')
-            best_snapshot = chal.get('snapshot')
-            best_head_crop = chal.get('head_crop')
-
             timestamp_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            file_prefix = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:19]
+            trk_id = chal.get('track_id', 0)
+            salt = uuid.uuid4().hex[:6]
+            file_prefix = f"{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}_t{trk_id}_{salt}"
 
             self.async_queue.put({
                 "plate": chal.get('plate'),
